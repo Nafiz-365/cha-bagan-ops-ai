@@ -10,6 +10,7 @@
 | Wave 2B Checks | R15, R16 (Scenarios Q, R) | ready |
 | Wave 2C Checks | Wave 2 engines through the API | ready |
 | Frontend sections | Observe, Attribute, Remediate, Agent & History tabs | ready |
+| PostgreSQL AuditStore | typed round-trip, config selection, opt-in database persistence | ready |
 | Pending checks (end of file) | R7–R14, R17 | not testable yet |
 
 Backend tests: 25 test functions in `backend/tests/`; the Wave 2 commit reports 35/35 passing.
@@ -21,7 +22,7 @@ Backend tests: 25 test functions in `backend/tests/`; the Wave 2 commit reports 
 ## Wave 1 Checks (Append new endpoint & UI verification steps below)
 
 Fixture reading: **corrected** (Section 17) by default. Add `?reading=part1` for the Part I files.
-Storage is in-memory: restarting the API clears incidents and history until the Postgres adapter lands.
+Storage is selected with `AUDIT_STORE`. Memory storage is used by tests and development; PostgreSQL storage persists incidents and ordered history across API restarts.
 
 ### Setup (PowerShell, repo root)
 ```powershell
@@ -64,6 +65,47 @@ environment; `frontend/scripts/next.mjs` and `frontend/src/lib/api.ts` are the o
 python tests/check_cases.py
 python -m pytest backend/tests -q
 ```
+
+### PostgreSQL AuditStore
+
+The adapter uses the existing AuditStore port. Connections come from a pool (`psycopg_pool`) that opens on first use. On the first storage operation in each process, the adapter creates the tables, the incident-ID sequence and the append-only trigger. It does this inside a PostgreSQL advisory lock, so two processes can start against the same database at once. Keep the connection string in the ignored root `.env`; do not commit it or paste it into chat. Do not edit `.env.example` with local credentials.
+
+1. Install backend requirements with `pip install -r backend/requirements.txt` (now `psycopg[binary,pool]`).
+2. In the root `.env`, set `AUDIT_STORE=postgres` and set `DATABASE_URL` to your PostgreSQL connection string. The required form is `postgresql://<user>:<password>@<host>:<port>/<database>`. URL-encode special characters in the password. Also set `DATABASE_POOL_MAX` and `DATABASE_CONNECT_TIMEOUT_SECONDS` (both integers ≥ 1; see `.env.example`). If either is missing, startup stops with `EnvError` naming it. A value of `0` gives `EnvError: <NAME>=0 must be at least 1`.
+3. Start the API with `python -m backend.api`. Open `http://127.0.0.1:8001/ready`; expect `"ready": true` and `"checks": {"store": true, ...}`. If the database is unavailable, readiness reports false; the API does not silently switch to memory.
+4. Open the console at `http://localhost:5173/console`, run a scenario and note its incident ID. Stop and restart the API, then reload the same incident and its history; both should still be present. The API response shapes and routes are unchanged.
+5. To return to the in-memory store, set `AUDIT_STORE=memory`; `DATABASE_URL` is then not required. Restart the API after changing `.env`.
+
+The codec test does not require PostgreSQL. The database integration test is opt-in and writes persistent records, so use a separate disposable test database—not your application database. Set `POSTGRES_TEST_DATABASE_URL` only in your local process environment, then run:
+
+```powershell
+python -m pytest backend/tests/test_postgres_store.py -q
+```
+
+Without `POSTGRES_TEST_DATABASE_URL`, the PostgreSQL integration test is skipped. Never put a real test connection string in shell history or tracked files.
+
+#### Store parity without a database
+- `python -m pytest backend/tests/test_audit_store_contract.py -q`: one behaviour spec runs on `memory`, `codec-roundtrip` and (opt-in) `postgres`. It checks ID format and uniqueness, save→get equality, upsert without reordering, insertion order, no aliasing of returned objects, per-entity append-ordered history, UTC timestamps and `ping`. The `postgres` cases are skipped without `POSTGRES_TEST_DATABASE_URL`.
+- `python -m pytest backend/tests/test_wave2_safety_and_agent.py -q`: every API flow test now runs twice, once on the memory store and once on `CodecRoundTripStore` (`backend/tests/stores.py`). The second store persists every incident and event through the PostgreSQL codec. If a test fails only in `[codec-roundtrip]`, a value would break in postgres mode, usually an unregistered type in `codec.py`.
+- `test_postgres_ping_is_false_for_unreachable_database` runs without a database. It needs `psycopg_pool` installed and expects `ping()` to return `False` within about 1 s.
+
+#### PostgreSQL-only checks (disposable database, `POSTGRES_TEST_DATABASE_URL` set)
+- `test_postgres_audit_events_are_append_only`: `UPDATE`/`DELETE` on `cha_bagan_audit_events` fails with `... is append-only (UPDATE rejected)`.
+- `test_postgres_concurrent_schema_bootstrap`: 4 stores bootstrap the schema at the same time without error.
+- By hand in `psql`: `UPDATE cha_bagan_audit_events SET note='x';` gives `ERROR: cha_bagan_audit_events is append-only (UPDATE rejected)`.
+
+#### Restart survival (API, `AUDIT_STORE=postgres`)
+1. Run scenario A, then plan → approve → execute (`idempotency_key` `rb-1`) → verify → close. Use the Wave 2C walkthrough below.
+2. Engage the kill switch, set an incident autonomy cap of L1, then release the kill switch.
+3. Stop the API (Ctrl+C; the pool closes on shutdown) and start it again.
+4. `GET /incidents/INC-001` shows the same status (`RESOLVED`), attribution and verification. `GET /history/INC-001` shows the same events in the same order. `GET /autonomy?incident_id=INC-001` still shows `incident_cap: "L1"`.
+5. Re-send the same action with key `rb-1`: 200 `"replayed": true`. Idempotency comes from the stored history.
+6. The next new scenario gets the next ID after the last one (the sequence lives in PostgreSQL), not `INC-001`.
+
+These do **not** survive a restart, by design (simulation state, not audit state): the `SimulatedCluster` live values, Git PR saga runs, the remediation router channel map, the reasoning-output repeat counter and the `PUT /slo` runtime override.
+
+#### Database down
+Stop PostgreSQL while the API runs. `/ready` returns `"store": false` within `DATABASE_CONNECT_TIMEOUT_SECONDS`, and store-backed routes return 503 `STORAGE_UNAVAILABLE`. The API never falls back to memory. Start PostgreSQL again: the next request succeeds, because the pool reconnects.
 
 ### Run API
 ```powershell
@@ -461,7 +503,8 @@ Default approver roles (`config/agent.yaml`): `incident-commander`, `sre-oncall`
 Optional static checks (manual): `cd frontend; npx tsc --noEmit; npm run lint`.
 
 Attribute tab:
-1. Run scenario `A`, open **Attribute**. Cause card shows `object_kind/object_name`, `field`,
+1. Run scenario `A`, open **Attribute**. Linked evidence records returned as an ID-keyed object render without a
+   runtime error. Cause card shows `object_kind/object_name`, `field`,
    `previous_value -> current_value`, `change_event` (+ revision id), author and age. Ruled-out table lists
    candidates (e.g. `fx-rates-cache` off-edge). Three evidence cards (metric / log / trace) are filled.
 2. Click **Confirm** -> green result, status `ATTRIBUTED`. Click it again -> `replayed: true` badge.
@@ -530,8 +573,8 @@ These features are planned in `PLAN.md` but not in the code. Add real steps when
 
 - **R17 load balancer:** two API instances (`--port 8001`, `--port 8002`) behind `stack/lb/nginx.conf` on :8080.
   Needs `backend/worker/` and a shared Postgres outbox; neither exists yet.
-- **Durable storage:** `MemoryAuditStore` loses incidents on restart. After the Postgres adapter lands, check
-  that incidents, history, budgets and the kill switch survive a restart and are shared across instances.
+- **PostgreSQL AuditStore:** restart survival is now covered in the PostgreSQL AuditStore section.
+  Cross-instance workflow atomicity and the shared outbox are still pending under R17.
 - **R7–R13 on Part II data:** `fixture_adapter.py` reads only scenarios A–H. Scenarios I–Q in
   `fixtures/advanced/` need a new telemetry adapter (72 h counters, OTLP traces and logs, 4 change sources).
 - **R7 collector faults:** `stack/faults/` (second Collector replica, `collector_outage.sh`).
@@ -631,3 +674,15 @@ Run `cd frontend; npm run dev`. The backend is not needed for steps 1–6.
    (`components/landing/HeroBackdrop.tsx`). `How it works` and `Safety` start with a faint green tint, and the
    closing section ends with a ridge horizon.
 10. `cd frontend; npx tsc --noEmit; npm run lint`.
+
+## Console sidebar and responsive layout
+
+1. At `/console`, search incidents by ID, scenario, service, or summary. Combine search with severity/status filters;
+   the count updates, and **Clear search and filters** restores the list when there are no matches.
+2. With a long incident list, scroll the list without covering **Run a fixture scenario** or the operator/autonomy
+   controls. Refresh and select an incident to confirm the active row remains clear.
+3. At 375×667 and 768×900, open the sidebar and verify the incident list, scenario runner, and footer controls do
+   not overlap. On mobile, selecting an incident closes the drawer; the close button also dismisses it. Tabs should
+   remain usable without horizontal page scrolling.
+4. Open an incident: the summary header, status badges, tabs, and dashboard content should fit the viewport. The
+   API status badge should match readiness; the empty state should offer a run-scenario action.

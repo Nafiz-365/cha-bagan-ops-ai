@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, AsyncIterator, Literal
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -11,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
+from backend.adapters.storage.postgres_store import AuditStoreUnavailable
 from backend.api.wiring import build
 from backend.core.domain.config import ConfigError
 from backend.core.domain.enums import EventType
@@ -22,7 +24,17 @@ from backend.core.engines.remediation import Result
 from backend.core.services.incident_service import UnknownRecord
 
 c = build()  # reads .env; stops with EnvError naming any missing or invalid variable
-app = FastAPI(title="CHA-BAGAN OPS AI", version="0.2.0")
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    yield
+    close = getattr(c.store, "close", None)  # PostgreSQL pool; the memory store has nothing to release
+    if callable(close):
+        close()
+
+
+app = FastAPI(title="CHA-BAGAN OPS AI", version="0.2.0", lifespan=_lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=list(c.settings.cors_origins), allow_methods=["*"],
                    allow_headers=["*"])
 
@@ -64,6 +76,12 @@ async def _config(_: Request, exc: ConfigError) -> JSONResponse:
 @app.exception_handler(InvalidTransition)
 async def _transition(_: Request, exc: InvalidTransition) -> JSONResponse:
     return _error(409, "INVALID_TRANSITION", str(exc), f"current status {exc.current.value} retained")
+
+
+@app.exception_handler(AuditStoreUnavailable)
+async def _storage_unavailable(_: Request, __: AuditStoreUnavailable) -> JSONResponse:
+    return _error(503, "STORAGE_UNAVAILABLE", "audit storage is unavailable",
+                  "check the configured audit store and database connectivity")
 
 
 async def _json(request: Request, allow_empty: bool = False) -> dict[str, Any]:

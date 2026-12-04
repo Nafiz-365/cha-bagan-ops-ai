@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import Link from "next/link";
-import { Activity, House, OctagonX, Play, Power, RefreshCw } from "lucide-react";
+import { Activity, House, OctagonX, Play, Power, RefreshCw, Search } from "lucide-react";
 
 import AgentHistoryTab from "@/components/AgentHistoryTab";
 import AttributeTab from "@/components/AttributeTab";
@@ -14,6 +14,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
+import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import {
@@ -31,6 +32,7 @@ import {
   SidebarMenuItem,
   SidebarProvider,
   SidebarTrigger,
+  useSidebar,
 } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -80,6 +82,53 @@ const ALL = "all";
 type HealthState = { state: "unknown" | "ok" | "down"; instance?: string };
 type ReadyState = { state: "unknown" | "ready" | "not-ready"; checks: Record<string, boolean>; reasoning?: string };
 
+function IncidentMenuItem({
+  incident,
+  active,
+  onSelect,
+}: {
+  incident: IncidentSummary;
+  active: boolean;
+  onSelect: (id: string) => void;
+}) {
+  const { isMobile, setOpenMobile } = useSidebar();
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton
+        isActive={active}
+        onClick={() => {
+          onSelect(incident.id);
+          if (isMobile) setOpenMobile(false);
+        }}
+        className="h-auto flex-col items-stretch gap-2 rounded-lg border border-transparent px-3 py-2.5 hover:border-sidebar-border hover:bg-sidebar-accent data-active:border-leaf/40 data-active:bg-sidebar-accent"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="flex min-w-0 items-center gap-1.5 font-mono text-xs">
+            <span className="truncate font-medium">{incident.id}</span>
+            <span className="shrink-0 text-faint">· {incident.scenario}</span>
+          </span>
+          {incident.burn_rate !== null && (
+            <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+              {burn(incident.burn_rate)}
+            </span>
+          )}
+        </div>
+        <span className="line-clamp-2 text-left text-xs leading-relaxed font-normal text-muted-foreground">
+          {incident.summary}
+        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant="outline" className={cn("h-5 px-1.5 text-[10px]", SEVERITY_CLASS[incident.severity])}>
+            {incident.severity}
+          </Badge>
+          <Badge variant="outline" className={cn("h-5 px-1.5 text-[10px]", STATUS_CLASS[incident.status])}>
+            {incident.status}
+          </Badge>
+        </div>
+      </SidebarMenuButton>
+    </SidebarMenuItem>
+  );
+}
+
 /** /ready answers 503 with the same body when a check fails, so read it from the error's extra fields too. */
 function readyFrom(res: Awaited<ReturnType<typeof api.ready>>): ReadyState {
   const body: Partial<Ready> = res.ok ? res.data : (res.error.extra as Partial<Ready>);
@@ -94,6 +143,7 @@ export default function ConsolePage() {
   const [health, setHealth] = useState<HealthState>({ state: "unknown" });
   const [readiness, setReadiness] = useState<ReadyState>({ state: "unknown", checks: {} });
   const [filters, setFilters] = useState<IncidentFilters>({});
+  const [incidentSearch, setIncidentSearch] = useState("");
   const [autonomy, setAutonomy] = useState<AutonomyStatus | null>(null);
   const [incidents, setIncidents] = useState<IncidentSummary[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -263,9 +313,30 @@ export default function ConsolePage() {
     else console.warn(health.state === "down" ? "[ops] API down" : "[ops] API not ready", detail);
   }, [health, readiness]);
 
-  const filtered = Boolean(filters.severity || filters.status);
+  const filtered = Boolean(filters.severity || filters.status || incidentSearch.trim());
+  const searchTerm = incidentSearch.trim().toLocaleLowerCase();
+  const visibleIncidents = searchTerm
+    ? incidents.filter((incident) =>
+        [incident.id, incident.scenario, incident.service, incident.summary]
+          .join(" ")
+          .toLocaleLowerCase()
+          .includes(searchTerm),
+      )
+    : incidents;
   const apiDown = health.state === "down";
   const apiNotReady = !apiDown && health.state === "ok" && readiness.state === "not-ready";
+  const apiStatus =
+    health.state === "unknown"
+      ? "Connecting"
+      : apiDown
+        ? "API offline"
+        : readiness.state === "ready"
+          ? "API ready"
+          : readiness.state === "unknown"
+            ? "Checking readiness"
+            : "API not ready";
+  const apiStatusClass =
+    apiDown ? "state state-bad" : health.state === "ok" && readiness.state === "ready" ? "state state-leaf" : "state state-warn";
   const failingChecks = Object.entries(readiness.checks)
     .filter(([, ok]) => !ok)
     .map(([k]) => k);
@@ -278,33 +349,47 @@ export default function ConsolePage() {
 
   return (
     <TooltipProvider>
-      <SidebarProvider style={{ "--sidebar-width": "17rem" } as CSSProperties}>
+      <SidebarProvider style={{ "--sidebar-width": "18rem" } as CSSProperties}>
         <Sidebar>
-          <SidebarHeader className="h-12 flex-row items-center gap-2 border-b border-sidebar-border px-4">
+          <SidebarHeader className="border-b border-sidebar-border px-4 py-4">
             <Link
               href="/"
-              className="flex items-center gap-2 rounded-md focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
+              className="flex min-w-0 items-center gap-3 rounded-md focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
               title="Home"
             >
-              <Activity className="size-4 text-leaf" aria-hidden />
-              <span className="font-display text-base leading-none font-medium">CHA-BAGAN OPS AI</span>
+              <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-leaf/20 bg-leaf/10">
+                <Activity className="size-4 text-leaf" aria-hidden />
+              </span>
+              <span className="min-w-0">
+                <span className="block truncate font-display text-base leading-none font-medium">CHA-BAGAN OPS AI</span>
+                <span className="mt-1 block text-[11px] text-muted-foreground">Incident operations</span>
+              </span>
             </Link>
           </SidebarHeader>
 
-          <SidebarContent>
-            <SidebarGroup className="min-h-0 flex-1">
-              <SidebarGroupLabel>
-                Incidents{" "}
-                <span className="ml-1 font-mono text-faint">
-                  {incidents.length}
-                  {filtered ? " filtered" : ""}
-                </span>
+          <SidebarContent className="min-h-0 overflow-y-auto">
+            <SidebarGroup className="min-h-0 flex-1 p-3">
+              <SidebarGroupLabel className="h-9 pr-8 text-[11px] font-semibold tracking-[0.12em] uppercase">
+                <span>Incidents</span>
+                <Badge variant="secondary" className="ml-auto h-5 min-w-5 justify-center px-1.5 font-mono text-[10px]">
+                  {visibleIncidents.length}
+                </Badge>
               </SidebarGroupLabel>
               <SidebarGroupAction title="Refresh incidents" onClick={() => void loadIncidents()}>
                 <RefreshCw />
                 <span className="sr-only">Refresh incidents</span>
               </SidebarGroupAction>
-              <SidebarGroupContent className="flex flex-col gap-2">
+              <SidebarGroupContent className="flex min-h-0 flex-1 flex-col gap-3">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden />
+                  <Input
+                    value={incidentSearch}
+                    onChange={(event) => setIncidentSearch(event.target.value)}
+                    placeholder="Search incidents"
+                    aria-label="Search incidents"
+                    className="h-9 pl-8 text-xs"
+                  />
+                </div>
                 <div className="grid grid-cols-2 gap-2">
                   <Select
                     value={filters.severity ?? ALL}
@@ -343,52 +428,53 @@ export default function ConsolePage() {
                     </SelectContent>
                   </Select>
                 </div>
-                {incidents.length === 0 ? (
-                  <Empty className="border border-dashed border-sidebar-border p-4 md:p-4">
+                {visibleIncidents.length === 0 ? (
+                  <Empty className="min-h-28 flex-none border border-dashed border-sidebar-border p-4 md:p-4">
                     <EmptyHeader>
-                      <EmptyTitle className="text-sm">{filtered ? "No matching incidents" : "No incidents yet"}</EmptyTitle>
+                      <EmptyTitle className="text-sm">
+                        {incidents.length === 0 ? "No incidents yet" : "No matching incidents"}
+                      </EmptyTitle>
                       <EmptyDescription className="text-xs">
-                        {filtered ? "Clear a filter to see more" : "Replay a scenario below"}
+                        {incidents.length === 0 ? "Replay a scenario below to get started" : "Try another search or clear filters"}
                       </EmptyDescription>
                     </EmptyHeader>
+                    {incidents.length > 0 && filtered && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={() => {
+                          setIncidentSearch("");
+                          setFilters({});
+                        }}
+                      >
+                        Clear search and filters
+                      </Button>
+                    )}
                   </Empty>
                 ) : (
-                  <SidebarMenu className="gap-1">
-                    {incidents.map((i) => (
-                      <SidebarMenuItem key={i.id}>
-                        <SidebarMenuButton
-                          isActive={i.id === activeId}
-                          onClick={() => selectIncident(i.id)}
-                          className="h-auto flex-col items-stretch gap-1 border border-transparent px-3 py-2 data-active:border-leaf/40"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono text-xs">
-                              {i.id} <span className="text-faint">· {i.scenario}</span>
-                            </span>
-                            {i.burn_rate !== null && <span className="font-mono text-xs text-faint">{burn(i.burn_rate)}</span>}
-                          </div>
-                          <span className="truncate text-xs font-normal text-muted-foreground">{i.summary}</span>
-                          <div className="flex flex-wrap items-center gap-1">
-                            <Badge variant="outline" className={SEVERITY_CLASS[i.severity]}>
-                              {i.severity}
-                            </Badge>
-                            <Badge variant="outline" className={STATUS_CLASS[i.status]}>
-                              {i.status}
-                            </Badge>
-                          </div>
-                        </SidebarMenuButton>
-                      </SidebarMenuItem>
-                    ))}
-                  </SidebarMenu>
+                  <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1">
+                    <SidebarMenu className="gap-1.5">
+                      {visibleIncidents.map((i) => (
+                        <IncidentMenuItem
+                          key={i.id}
+                          incident={i}
+                          active={i.id === activeId}
+                          onSelect={selectIncident}
+                        />
+                      ))}
+                    </SidebarMenu>
+                  </div>
                 )}
               </SidebarGroupContent>
             </SidebarGroup>
 
-            <SidebarGroup>
-              <SidebarGroupLabel>Replay scenario</SidebarGroupLabel>
+            <SidebarGroup className="shrink-0 border-t border-sidebar-border px-3 pt-3 pb-4">
+              <SidebarGroupLabel className="h-8 px-1 text-[11px] font-semibold tracking-[0.12em] uppercase">
+                Run a fixture scenario
+              </SidebarGroupLabel>
               <SidebarGroupContent className="flex items-center gap-2">
                 <Select value={pick} onValueChange={(v) => v && setPick(v as ScenarioId)}>
-                  <SelectTrigger size="sm" className="flex-1" aria-label="Scenario">
+                  <SelectTrigger size="sm" className="h-9 flex-1" aria-label="Scenario">
                     <SelectValue>{(v: ScenarioId) => `Scenario ${v}`}</SelectValue>
                   </SelectTrigger>
                   <SelectContent>
@@ -399,19 +485,19 @@ export default function ConsolePage() {
                     ))}
                   </SelectContent>
                 </Select>
-                <Button size="sm" disabled={running !== null} onClick={() => void runScenario(pick)}>
+                <Button size="sm" className="h-9 px-3" disabled={running !== null} onClick={() => void runScenario(pick)}>
                   {running ? <RefreshCw className="size-4 animate-spin" aria-hidden /> : <Play className="size-4" aria-hidden />}
-                  Run
+                  {running ? "Running" : "Run"}
                 </Button>
               </SidebarGroupContent>
             </SidebarGroup>
           </SidebarContent>
 
-          <SidebarFooter className="gap-3 border-t border-sidebar-border p-4">
+          <SidebarFooter className="shrink-0 gap-4 border-t border-sidebar-border bg-sidebar px-4 py-4">
             <div className="flex flex-col gap-2">
-              <span className="text-xs text-faint">Acting as</span>
+              <span className="text-[11px] font-semibold tracking-[0.12em] text-muted-foreground uppercase">Operator role</span>
               <Select value={role} onValueChange={(v) => v && setRole(v as Role)}>
-                <SelectTrigger size="sm" className="w-full" aria-label="Role">
+                <SelectTrigger size="sm" className="h-9 w-full" aria-label="Role">
                   <SelectValue>{(v: Role) => ROLE_LABEL[v]}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
@@ -426,13 +512,13 @@ export default function ConsolePage() {
 
             <div className="flex flex-col gap-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs text-faint">Autonomy cap</span>
-                <span className="font-mono text-xs text-faint" title="Effective default level">
+                <span className="text-[11px] font-semibold tracking-[0.12em] text-muted-foreground uppercase">Autonomy cap</span>
+                <span className="font-mono text-[11px] text-faint" title="Effective default level">
                   effective {effectiveLevel}
                 </span>
               </div>
               <Select value={levelScope} onValueChange={(v) => v && setLevelScope(v as LevelScope)}>
-                <SelectTrigger size="sm" className="w-full" aria-label="Autonomy scope">
+                <SelectTrigger size="sm" className="h-9 w-full" aria-label="Autonomy scope">
                   <SelectValue>{(v: LevelScope) => (v === "incident" ? "This incident" : "Global")}</SelectValue>
                 </SelectTrigger>
                 <SelectContent>
@@ -465,7 +551,7 @@ export default function ConsolePage() {
                   </ToggleGroupItem>
                 ))}
               </ToggleGroup>
-              <span className="font-mono text-xs text-faint">cap {currentCap ?? "none"}</span>
+              <span className="font-mono text-[11px] text-faint">cap {currentCap ?? "none"}</span>
             </div>
           </SidebarFooter>
         </Sidebar>
@@ -478,7 +564,7 @@ export default function ConsolePage() {
           )}
           <header
             className={cn(
-              "sticky top-0 z-20 flex h-12 items-center gap-3 border-b bg-background px-4",
+              "sticky top-0 z-20 flex min-h-12 flex-wrap items-center gap-2 border-b bg-background px-3 py-2 sm:h-12 sm:flex-nowrap sm:gap-3 sm:px-4 sm:py-0",
               killOn ? "border-bad/60" : "border-border",
             )}
           >
@@ -492,8 +578,11 @@ export default function ConsolePage() {
               <House className="size-4" aria-hidden />
             </Link>
             <Separator orientation="vertical" className="h-4" />
-            <span className="text-sm text-faint">Kolapata Pay · payments</span>
-            <div className="ml-auto flex items-center gap-2">
+            <span className="min-w-0 truncate text-sm text-muted-foreground">Kolapata Pay · payments</span>
+            <Badge variant="outline" className={cn("ml-auto hidden shrink-0 text-[10px] sm:inline-flex", apiStatusClass)} aria-live="polite">
+              {apiStatus}
+            </Badge>
+            <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:ml-0 sm:gap-2">
               <ServicesSheet />
               <ThemeToggle />
               {killOn ? (
@@ -522,7 +611,7 @@ export default function ConsolePage() {
             </div>
           </header>
 
-          <main className="mx-auto flex w-full max-w-[1600px] flex-1 flex-col gap-6 p-6">
+          <div className="mx-auto flex w-full min-w-0 max-w-[1600px] flex-1 flex-col gap-4 p-4 sm:gap-6 sm:p-6">
             {(apiDown || apiNotReady) && (
               <Alert variant="destructive">
                 <AlertTitle>{apiDown ? "API down" : "API not ready"}</AlertTitle>
@@ -559,17 +648,23 @@ export default function ConsolePage() {
             )}
 
             {!active ? (
-              <Empty className="flex-1 border border-dashed">
+              <Empty className="min-h-[320px] flex-1 border border-dashed bg-card/60 px-4 sm:px-6">
                 <EmptyHeader>
                   <EmptyTitle>No incident open</EmptyTitle>
                   <EmptyDescription>Replay a scenario or pick an incident from the sidebar</EmptyDescription>
                 </EmptyHeader>
+                <Button disabled={running !== null} onClick={() => void runScenario(pick)}>
+                  {running ? <RefreshCw className="size-4 animate-spin" aria-hidden /> : <Play className="size-4" aria-hidden />}
+                  {running ? `Running scenario ${running}` : `Run scenario ${pick}`}
+                </Button>
               </Empty>
             ) : (
               <>
-                <section className="flex flex-col gap-2">
+                <section className="flex min-w-0 flex-col gap-3 rounded-xl border bg-card p-4 shadow-sm sm:p-5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-sm text-muted-foreground">{active.id}</span>
+                    <span className="text-faint" aria-hidden>·</span>
+                    <span className="font-mono text-xs text-faint">{active.scenario_ref}</span>
                     <Badge variant="outline" className={SEVERITY_CLASS[active.severity]}>
                       {active.severity}
                     </Badge>
@@ -577,19 +672,19 @@ export default function ConsolePage() {
                       {active.status}
                     </Badge>
                   </div>
-                  <h1 className="text-xl leading-7 font-medium text-balance">{active.summary}</h1>
+                  <h1 className="font-heading text-xl leading-7 font-medium text-balance sm:text-2xl">{active.summary}</h1>
                   <p className="font-mono text-xs text-faint">
-                    {active.service} · {active.scenario_ref} · {active.created_at_display}
+                    {active.service} · {active.created_at_display}
                   </p>
                   {active.severity_reason && <p className="text-sm text-muted-foreground">{active.severity_reason}</p>}
                 </section>
 
-                <Tabs defaultValue="observe" className="flex-1 gap-6">
-                  <TabsList variant="line" className="w-full justify-start border-b border-border">
-                    <TabsTrigger value="observe" className="flex-none px-3">Observe</TabsTrigger>
-                    <TabsTrigger value="attribute" className="flex-none px-3">Attribute</TabsTrigger>
-                    <TabsTrigger value="remediate" className="flex-none px-3">Remediate</TabsTrigger>
-                    <TabsTrigger value="agent" className="flex-none px-3">Agent &amp; history</TabsTrigger>
+                <Tabs defaultValue="observe" className="min-w-0 flex-1 gap-4 sm:gap-6">
+                  <TabsList variant="line" className="no-scrollbar w-full justify-start overflow-x-auto border-b border-border">
+                    <TabsTrigger value="observe" className="flex-none whitespace-nowrap px-3">Observe</TabsTrigger>
+                    <TabsTrigger value="attribute" className="flex-none whitespace-nowrap px-3">Attribute</TabsTrigger>
+                    <TabsTrigger value="remediate" className="flex-none whitespace-nowrap px-3">Remediate</TabsTrigger>
+                    <TabsTrigger value="agent" className="flex-none whitespace-nowrap px-3">Agent &amp; history</TabsTrigger>
                   </TabsList>
                   <TabsContent value="observe">
                     <ObserveTab incident={active} role={role} onRecomputed={handleRecomputed} onError={showError} />
@@ -613,7 +708,7 @@ export default function ConsolePage() {
                 </Tabs>
               </>
             )}
-          </main>
+          </div>
         </SidebarInset>
       </SidebarProvider>
     </TooltipProvider>

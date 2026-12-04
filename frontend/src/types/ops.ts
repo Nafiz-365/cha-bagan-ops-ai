@@ -281,7 +281,7 @@ export interface IncidentDetail {
   verification: Verification | null;
   closure: Closure | null;
   status: Status;
-  evidence_records: JsonObject[];
+  evidence_records: Record<string, JsonObject>;
   plans: JsonObject[];
   autonomy: AutonomyLevel;
   history: HistoryEvent[];

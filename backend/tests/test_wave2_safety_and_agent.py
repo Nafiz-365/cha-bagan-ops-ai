@@ -17,6 +17,7 @@ from backend.adapters.telemetry.fixture_adapter import FixtureTelemetry
 from backend.api import main
 from backend.api.wiring import build
 from backend.core.ports.driven import ReasoningOutput
+from backend.tests.stores import CodecRoundTripStore
 
 ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 12, 3, 3, 0, tzinfo=timezone(timedelta(hours=6)))   # 65+ min after scenario A's commit
@@ -47,13 +48,15 @@ class Scripted:
         return ReasoningOutput("scripted", json.dumps({"incident_id": brief.incident_id, "evidence": [cited], **plan}))
 
 
-@pytest.fixture
-def make(monkeypatch):
+@pytest.fixture(params=["memory", "codec-roundtrip"])
+def make(monkeypatch, request):
+    """Every API flow runs twice: on the memory store and on a store that persists through the PostgreSQL codec."""
     monkeypatch.setenv("SAFETY_REFERENCE_TIME", "decision_time")
 
     def factory(agent_reasoning=None, telemetry=None):
+        store = CodecRoundTripStore() if request.param == "codec-roundtrip" else None
         container = build(reasoning=RulesReasoning(), agent_reasoning=agent_reasoning, telemetry=telemetry,
-                          clock=FixedClock(NOW))
+                          clock=FixedClock(NOW), store=store)
         monkeypatch.setattr(main, "c", container)
         return TestClient(main.app), container
 

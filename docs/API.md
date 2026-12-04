@@ -58,3 +58,7 @@ AI processing may be synchronous or asynchronous. If asynchronous, keep the stor
 The three 409 cases are different failures and must be distinguishable.
 
 Error body shape and validation order (field presence and type → identifier resolution → idempotency → authorisation and approval → state preconditions) are in Section 12. Worked request bodies are in [`examples/api/`](../examples/api/).
+
+## Audit storage availability
+
+The backend selects `memory` or `postgres` through `AUDIT_STORE` in the root `.env`. PostgreSQL requires a private `DATABASE_URL`; do not commit that URL or its credentials. When PostgreSQL is selected but unavailable, `/ready` returns 503 with the store check marked false, and an API operation that cannot persist or read audit state returns a generic `503 STORAGE_UNAVAILABLE` response. The application does not silently switch to memory. This adapter does not provide the R17 worker/outbox or make a multi-operation workflow atomic across instances.

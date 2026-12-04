@@ -9,7 +9,7 @@
 
 ## Current State (keep in sync with PLAN.md)
 - Composition root: `backend/api/wiring.py`. Remediation port routes via `adapters/remediation/router.py` to `simulated_cluster.py` (channel `cluster`) or `git_pr_saga.py` (channel `gitops`).
-- AuditStore is `adapters/storage/memory_store.py` (in-memory, not durable). The Postgres adapter, `backend/worker/` and the :8002 instance do not exist yet.
+- AuditStore is selected with `AUDIT_STORE=memory|postgres`: `adapters/storage/memory_store.py` remains for development/tests and `adapters/storage/postgres_store.py` persists incidents and ordered history. PostgreSQL uses `DATABASE_URL`, `DATABASE_POOL_MAX` and `DATABASE_CONNECT_TIMEOUT_SECONDS` (pooled connections, schema bootstrapped once per process under an advisory lock, audit events append-only via trigger). The worker/outbox and the :8002 instance do not exist yet.
 - Env: NO hard-coded env values or fallbacks in code. Backend reads root `.env` only through `backend/adapters/config/env.py` (`load_settings` -> `Settings`; missing/invalid -> `EnvError`); run with `python -m backend.api`. Frontend reads `frontend/.env.local` via `node --env-file` in `frontend/scripts/next.mjs` (`PORT`, `NEXT_PUBLIC_API_URL`). Tests load `.env.example` (`backend/tests/conftest.py`). Never commit `.env` or `.env.local`; add every new variable to the matching `.env.example`.
 - Telemetry adapter `adapters/telemetry/fixture_adapter.py` reads only scenarios A–H (`FIXTURE_READING=corrected|part1`). Part II scenarios I–Q have no adapter yet.
 - Safety gate order (`core/engines/safety_chain.py`): human_recency -> emergency_change -> self_heal_ownership -> sync_window -> idempotency -> blast_radius -> autonomy_level -> approval.

@@ -40,7 +40,7 @@ imports a framework, SDK or adapter.
 | MetricsQuery, LogQuery, TraceQuery, ChangeEvent | `telemetry/fixture_adapter.py` (scenarios A–H) |
 | Remediation | `remediation/router.py` → `simulated_cluster.py` (`cluster`) or `git_pr_saga.py` (`gitops`) |
 | Reasoning | `reasoning/rules_adapter.py`, `llm_adapter.py` (gemini, groq, openrouter; `temperature=0`; falls back to rules), `fault_adapter.py` (Scenario R) |
-| AuditStore | `storage/memory_store.py` (in-memory; Postgres planned) |
+| AuditStore | `storage/memory_store.py` (development/testing) or `storage/postgres_store.py` (durable; selected with `AUDIT_STORE`) |
 | Notification, Clock | `system/basic.py` |
 
 ### Core engines (`backend/core/engines/`)
@@ -77,9 +77,9 @@ Observe, Attribute, Remediate, Agent & History. Times are shown in BST (UTC+6).
 
 ### Configuration
 
-- `.env` (backend, from `.env.example`): server (`API_HOST`, `API_PORT`, `INSTANCE_ID`, `CORS_ORIGINS`), paths (`FIXTURES_DIR`, `SLO_CONFIG`, `AGENT_CONFIG`, `FAULTS_FILE`), data (`FIXTURE_READING`, `SAFETY_REFERENCE_TIME`), reasoning (`REASONING_ADAPTER`, `FAULT_ID`), LLM (`AI_PROVIDER`, `<PROVIDER>_URL`, `<PROVIDER>_MODEL`, `<PROVIDER>_API_KEY`, `AI_API_KEY`). Read only by `backend/adapters/config/env.py`.
+- `.env` (backend, from `.env.example`): server (`API_HOST`, `API_PORT`, `INSTANCE_ID`, `CORS_ORIGINS`), paths (`FIXTURES_DIR`, `SLO_CONFIG`, `AGENT_CONFIG`, `FAULTS_FILE`), data (`FIXTURE_READING`, `SAFETY_REFERENCE_TIME`), audit storage (`AUDIT_STORE=memory|postgres`, `DATABASE_URL` when using Postgres), reasoning (`REASONING_ADAPTER`, `FAULT_ID`), LLM (`AI_PROVIDER`, `<PROVIDER>_URL`, `<PROVIDER>_MODEL`, `<PROVIDER>_API_KEY`, `AI_API_KEY`). Read only by `backend/adapters/config/env.py`.
 - `frontend/.env.local` (from `frontend/.env.example`): `PORT`, `NEXT_PUBLIC_API_URL`.
-- No fallback values in code: a missing or invalid variable stops startup with an error naming it.
+- No fallback values in code: a missing or invalid variable stops startup with an error naming it. `AUDIT_STORE=memory` is intended for development/tests; `AUDIT_STORE=postgres` requires a private `DATABASE_URL`. PostgreSQL connection failures are reported through `/ready` and storage requests return a generic 503; there is no silent fallback to memory.
 - `config/slo.yaml`: SLOs, exclusions, burn ladder, safety holds, timezone. Re-read on change, so judges can edit it live.
 - `config/agent.yaml`: LLM timeout, autonomy, tool allowlist, budgets, approvals.
 
@@ -97,7 +97,7 @@ Full checks: [TESTING.md](TESTING.md).
 
 ### Not built yet
 
-R17 (worker, Postgres outbox, second instance behind nginx), durable storage, Part II adapter for scenarios I–Q
+R17 (worker, Postgres outbox, second instance behind nginx), Part II adapter for scenarios I–Q
 (R7–R13), live Prometheus/Loki/Tempo adapters, R14 calibration, ADRs and C4 diagram. See [PLAN.md](PLAN.md).
 
 ## Challenge materials (from the organizers)

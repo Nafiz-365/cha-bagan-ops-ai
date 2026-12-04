@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { AlertTriangle, ArrowRight, CheckCircle2, GitCommitHorizontal, Pencil, XCircle } from "lucide-react";
 
 import ApiErrorAlert from "@/components/ApiErrorAlert";
@@ -266,8 +266,7 @@ function recordLine(record: JsonObject | undefined): string | null {
   return parts.length ? parts.join(" · ") : null;
 }
 
-function EvidenceGrid({ evidence, records }: { evidence: EvidenceItem[]; records: JsonObject[] }) {
-  const byId = useMemo(() => new Map(records.map((r) => [String(r.id ?? ""), r])), [records]);
+function EvidenceGrid({ evidence, records }: { evidence: EvidenceItem[]; records: Record<string, JsonObject> }) {
   return (
     <Card>
       <CardHeader>
@@ -291,7 +290,7 @@ function EvidenceGrid({ evidence, records }: { evidence: EvidenceItem[]; records
               ) : (
                 <ul className="space-y-2">
                   {items.map((e) => {
-                    const extra = recordLine(byId.get(e.id));
+                    const extra = recordLine(records[e.id]);
                     return (
                       <li key={e.id} className="rounded-md border border-border p-2">
                         <div className="flex items-center justify-between gap-2">

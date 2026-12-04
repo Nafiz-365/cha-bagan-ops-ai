@@ -5,18 +5,17 @@
 | Wave | State | Notes |
 |---|---|---|
 | Wave 1 | Done | Core, ports, state machine, R1–R3, fixture + 3 reasoning adapters, FastAPI routes, architecture test. UI built in Next.js (not Vite). |
-| Wave 2 | Mostly done | R4–R6 and R15–R16 done. **R17 not started:** no `backend/worker/`, no Postgres outbox, no :8002 instance. |
+| Wave 2 | Mostly done | R4–R6 and R15–R16 done. **R17 not started:** no `backend/worker/`, no Postgres outbox, no :8002 instance. PostgreSQL-backed AuditStore is implemented (pooled, safe for concurrent schema bootstrap, append-only events, contract-tested against the memory store); this is storage only, not the R17 architecture. |
 | Wave 3 | Started | `git_pr_saga.py` (R11, simulated) exists. R7–R10 and R12–R14 on scenarios I–Q not started. No ADRs or C4 diagram. |
 | Wave 4 | Not started | — |
 
 ### Open gaps, in priority order
-1. **Postgres AuditStore adapter.** `MemoryAuditStore` loses all incidents on restart. R17, cross-instance budgets and the kill switch need a shared store.
-2. **R17.** Add `backend/worker/` and the outbox. Run 2 API instances behind `stack/lb/nginx.conf` on :8080.
-3. **Part II telemetry adapter.** `fixture_adapter.py` reads only A–H (`fixtures/`, `fixtures/corrected/`). I–Q in `fixtures/advanced/` need 72 h counters, OTLP traces and logs, and 4 change sources.
-4. **Live stack adapters** (Prometheus, Loki, Tempo) for R7 and R9.
-5. **R13 alerts and meta-telemetry, R14 calibration.**
-6. **Docs:** 5 ADRs and a C4 diagram in `docs/`.
-7. Never hard-code record IDs. Judges may regenerate fixtures with a new `--seed`.
+1. **R17.** Add `backend/worker/` and the shared outbox. Run 2 API instances behind `stack/lb/nginx.conf` on :8080. The current Postgres AuditStore persists individual operations but does not make multi-operation workflows atomic across API instances.
+2. **Part II telemetry adapter.** `fixture_adapter.py` reads only A–H (`fixtures/`, `fixtures/corrected/`). I–Q in `fixtures/advanced/` need 72 h counters, OTLP traces and logs, and 4 change sources.
+3. **Live stack adapters** (Prometheus, Loki, Tempo) for R7 and R9.
+4. **R13 alerts and meta-telemetry, R14 calibration.**
+5. **Docs:** 5 ADRs and a C4 diagram in `docs/`.
+6. Never hard-code record IDs. Judges may regenerate fixtures with a new `--seed`.
 
 
 ## Wave 1 (Now – 4:00 PM | Checkpoint 1)

@@ -17,6 +17,7 @@ REASONING_ADAPTERS: tuple[str, ...] = ("rules", "llm", "fault")
 AI_PROVIDERS: tuple[str, ...] = ("gemini", "groq", "openrouter")
 FIXTURE_READINGS: tuple[str, ...] = ("corrected", "part1")
 REFERENCE_TIMES: tuple[str, ...] = ("decision_time", "wall")
+AUDIT_STORES: tuple[str, ...] = ("memory", "postgres")
 
 
 class EnvError(ValueError):
@@ -50,6 +51,13 @@ def require_int(name: str) -> int:
         raise EnvError(f"{name}={value!r} must be an integer") from None
 
 
+def require_positive_int(name: str) -> int:
+    value = require_int(name)
+    if value < 1:
+        raise EnvError(f"{name}={value!r} must be at least 1")
+    return value
+
+
 def require_path(name: str, root: Path) -> Path:
     path = Path(require(name))
     path = path if path.is_absolute() else root / path
@@ -75,6 +83,10 @@ class LlmEnv:
 
 @dataclass(frozen=True)
 class Settings:
+    audit_store: str
+    database_url: str | None
+    database_pool_max: int | None  # only when audit_store == "postgres"
+    database_connect_timeout_seconds: int | None  # only when audit_store == "postgres"
     reasoning_adapter: str
     fault_id: str
     llm: LlmEnv | None  # only when reasoning_adapter == "llm"
@@ -104,7 +116,13 @@ def _llm() -> LlmEnv:
 def load_settings(root: Path) -> Settings:
     load_env(root / ".env")
     adapter = choice("REASONING_ADAPTER", REASONING_ADAPTERS)
+    audit_store = choice("AUDIT_STORE", AUDIT_STORES)
+    postgres = audit_store == "postgres"
     return Settings(
+        audit_store=audit_store,
+        database_url=require("DATABASE_URL") if postgres else None,
+        database_pool_max=require_positive_int("DATABASE_POOL_MAX") if postgres else None,
+        database_connect_timeout_seconds=require_positive_int("DATABASE_CONNECT_TIMEOUT_SECONDS") if postgres else None,
         reasoning_adapter=adapter,
         fault_id=optional("FAULT_ID"),
         llm=_llm() if adapter == "llm" else None,

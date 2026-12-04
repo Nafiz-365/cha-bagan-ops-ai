@@ -16,6 +16,7 @@ from backend.adapters.remediation.git_pr_saga import GitPrSaga
 from backend.adapters.remediation.router import ChannelRouter
 from backend.adapters.remediation.simulated_cluster import SimulatedCluster
 from backend.adapters.storage.memory_store import MemoryAuditStore
+from backend.adapters.storage.postgres_store import PostgresAuditStore
 from backend.adapters.system.basic import LogNotification, SystemClock
 from backend.adapters.telemetry.fixture_adapter import FixtureTelemetry
 from backend.core.domain.config import ConfigError
@@ -27,7 +28,7 @@ from backend.core.engines.remediation import RemediationEngine
 from backend.core.engines.safety_chain import SafetyPolicy
 from backend.core.engines.verification import VerificationEngine
 from backend.core.engines.workflow import IncidentWorkflow
-from backend.core.ports.driven import Clock, Reasoning
+from backend.core.ports.driven import AuditStore, Clock, Reasoning
 from backend.core.services.incident_service import IncidentService
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -38,7 +39,7 @@ _LOG = logging.getLogger("cha_bagan.wiring")
 class Container:
     service: IncidentService
     telemetry: FixtureTelemetry
-    store: MemoryAuditStore
+    store: AuditStore
     slo: SloConfigProvider
     reading: str
     reasoning_name: str
@@ -72,6 +73,17 @@ def _reasoning(settings: Settings, agent: dict[str, Any]) -> tuple[str, Reasonin
                               RulesReasoning())
 
 
+def _audit_store(settings: Settings) -> AuditStore:
+    if settings.audit_store == "memory":
+        return MemoryAuditStore()
+    if (settings.database_url is None or settings.database_pool_max is None
+            or settings.database_connect_timeout_seconds is None):
+        raise ValueError("DATABASE_URL, DATABASE_POOL_MAX and DATABASE_CONNECT_TIMEOUT_SECONDS are required "
+                         "when AUDIT_STORE=postgres")
+    return PostgresAuditStore(settings.database_url, pool_max=settings.database_pool_max,
+                              connect_timeout_seconds=settings.database_connect_timeout_seconds)
+
+
 def _reference_time(mode: str, telemetry: FixtureTelemetry, clock: Clock) -> Callable[[Incident], datetime]:
     """Human-recency is judged at the scenario's `context.decision_time` when the fixture declares one (Scenario F:
     "a human just changed it"), otherwise at the wall clock. SAFETY_REFERENCE_TIME=wall forces the wall clock."""
@@ -87,9 +99,11 @@ def _reference_time(mode: str, telemetry: FixtureTelemetry, clock: Clock) -> Cal
 
 
 def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | None = None,
-          telemetry: FixtureTelemetry | None = None, clock: Clock | None = None) -> Container:
+          telemetry: FixtureTelemetry | None = None, clock: Clock | None = None,
+          store: AuditStore | None = None) -> Container:
     """Keyword overrides exist for tests and demos; production wiring comes from .env and config files.
-    `agent_reasoning` lets the bounded agent use a different adapter from the incident narrator (default: same)."""
+    `agent_reasoning` lets the bounded agent use a different adapter from the incident narrator (default: same).
+    `store` replaces the AUDIT_STORE selection (tests use it to run API flows through a codec round-trip)."""
     settings = load_settings(ROOT)
 
     def _agent_raw() -> dict[str, Any]:
@@ -102,7 +116,8 @@ def build(*, reasoning: Reasoning | None = None, agent_reasoning: Reasoning | No
         name, chosen = _reasoning(settings, _agent_raw())
     telemetry = telemetry or FixtureTelemetry(settings.fixtures_dir)
     clock = clock or SystemClock()
-    store = MemoryAuditStore()
+    if store is None:
+        store = _audit_store(settings)
     notifier = LogNotification()
     slo = SloConfigProvider(settings.slo_config)
     service = IncidentService(telemetry, telemetry, telemetry, telemetry, chosen, notifier, store, clock, slo)
