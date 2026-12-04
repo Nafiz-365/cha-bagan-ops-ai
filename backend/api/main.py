@@ -1,0 +1,395 @@
+"""FastAPI driving adapter. Routes are thin: validation order and state rules live in backend/core."""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any, Literal
+
+from fastapi import FastAPI, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict
+
+from backend.api.wiring import build
+from backend.core.domain.config import ConfigError
+from backend.core.domain.enums import EventType
+from backend.core.domain.models import to_display
+from backend.core.domain.serialize import to_jsonable
+from backend.core.domain.state_machine import Incident, InvalidTransition
+from backend.core.engines.guardrails import scan_text
+from backend.core.engines.remediation import Result
+from backend.core.services.incident_service import UnknownRecord
+
+c = build()  # reads .env; stops with EnvError naming any missing or invalid variable
+app = FastAPI(title="CHA-BAGAN OPS AI", version="0.2.0")
+app.add_middleware(CORSMiddleware, allow_origins=list(c.settings.cors_origins), allow_methods=["*"],
+                   allow_headers=["*"])
+
+_AGENT_EVENTS = frozenset({
+    EventType.AGENT_PROPOSAL, EventType.AGENT_ESCALATED, EventType.OPERATOR_QUESTION, EventType.OPERATOR_CORRECTION,
+    EventType.INJECTION_FLAGGED, EventType.GUARDRAIL_REJECTED, EventType.BUDGET_BREACHED, EventType.AUTONOMY_CHANGED,
+})
+
+
+class BadBody(Exception):
+    """Empty, unparseable or non-object request body (Section 12: 400)."""
+
+
+def _error(status: int, code: str, message: str, detail: str) -> JSONResponse:
+    return JSONResponse({"error": code, "message": message, "detail": detail}, status_code=status)
+
+
+@app.exception_handler(BadBody)
+async def _bad_body(_: Request, exc: BadBody) -> JSONResponse:
+    return _error(400, "INVALID_BODY", str(exc), "send a JSON object; field rules are reported as 422")
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid(_: Request, exc: RequestValidationError) -> JSONResponse:
+    fields = "; ".join(f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors())
+    return _error(422, "INVALID_INPUT", "request validation failed", fields)
+
+
+@app.exception_handler(UnknownRecord)
+async def _unknown(_: Request, exc: UnknownRecord) -> JSONResponse:
+    return _error(404, f"UNKNOWN_{exc.kind.upper()}", str(exc), "the record was not found; nothing was substituted")
+
+
+@app.exception_handler(ConfigError)
+async def _config(_: Request, exc: ConfigError) -> JSONResponse:
+    return _error(422, "INVALID_CONFIG", str(exc), f"correct field '{exc.field_name}'")
+
+
+@app.exception_handler(InvalidTransition)
+async def _transition(_: Request, exc: InvalidTransition) -> JSONResponse:
+    return _error(409, "INVALID_TRANSITION", str(exc), f"current status {exc.current.value} retained")
+
+
+async def _json(request: Request, allow_empty: bool = False) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw.strip():
+        if allow_empty:
+            return {}
+        raise BadBody("request body is empty")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise BadBody("request body is not valid JSON") from None
+    if not isinstance(data, dict):
+        raise BadBody("request body must be a JSON object")
+    return data
+
+
+def _reply(result: Result) -> JSONResponse:
+    return JSONResponse(to_jsonable(result.body), status_code=result.status)
+
+
+class ExclusionPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str
+    enabled: bool | None = None
+    match: dict[str, Any] | None = None
+
+
+class TierPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    tier: int
+    long: str
+    short: str
+    factor: float
+    action: str = "page"
+
+
+class SloPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    service: str | None = None
+    objective: float | None = None
+    window_days: int | None = None
+    exclusions: list[ExclusionPatch] | None = None
+    burn_rate_ladder: list[TierPatch] | None = None
+    history_assumption: Literal["sustained", "clean"] | None = None
+    sev1_burn_factor: float | None = None
+    actor: str = "operator"
+
+
+def _ref(scenario_id: str, reading: str | None) -> str:
+    return f"{reading or c.reading}/{scenario_id.upper()}"
+
+
+def _scope_ref(scenario_id: str | None, incident_id: str | None, reading: str | None) -> str:
+    if incident_id:
+        return c.service.incident(incident_id).scenario_ref
+    if scenario_id:
+        return _ref(scenario_id, reading)
+    raise RequestValidationError([{"loc": ("query", "scenario_id"), "msg": "set scenario_id or incident_id",
+                                   "type": "missing"}])
+
+
+def _aware(value: datetime | None, name: str) -> datetime | None:
+    if value is not None and value.tzinfo is None:
+        raise RequestValidationError([{"loc": ("query", name), "msg": "timestamp needs a UTC offset",
+                                       "type": "value_error"}])
+    return value
+
+
+def _summary(i: Incident) -> dict[str, Any]:
+    return to_jsonable({
+        "id": i.id, "scenario": i.scenario_ref, "service": i.service, "summary": i.summary,
+        "status": i.status, "severity": i.severity, "severity_reason": i.severity_reason,
+        "burn_rate": i.indicator.primary.burn_rate, "decision": i.attribution.decision,
+        "created_at": i.created_at, "created_at_display": to_display(i.created_at),
+    })
+
+
+def _detail(i: Incident) -> dict[str, Any]:
+    body = to_jsonable(i)
+    body["indicator"]["firing_tiers"] = list(i.indicator.firing_tiers)
+    body["evidence_records"] = to_jsonable(c.service.evidence_records(i))
+    body["plans"] = to_jsonable(c.workflow.plans(i.id))
+    body["autonomy"] = c.control.effective(i.id).value
+    body["history"] = to_jsonable(c.store.history(i.id))
+    return body
+
+
+def _slo_view(scenario: str | None, reading: str | None) -> dict[str, Any]:
+    config = c.slo()
+    indicators: dict[str, Any] = {}
+    if scenario:
+        for name, value in c.service.indicators(_ref(scenario, reading)).items():
+            indicators[name] = {**to_jsonable(value), "firing_tiers": list(value.firing_tiers)}
+    return {"source": c.slo.source(), "config": to_jsonable(config), "scenario": scenario, "indicators": indicators}
+
+
+def _flags(record_id: str, kind: str, text: str) -> list[str]:
+    flag = scan_text(record_id, kind, "message", text or "")
+    return list(flag.patterns) if flag is not None else []
+
+
+# ---------------------------------------------------------------------------------------------------- health / config
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok", "instance": c.instance}
+
+
+@app.get("/ready")
+def ready() -> JSONResponse:
+    checks = {"store": c.store.ping(), "fixtures": c.telemetry.available()}
+    try:
+        c.slo()
+        checks["slo_config"] = True
+    except (ConfigError, OSError):
+        checks["slo_config"] = False
+    ok = all(checks.values())
+    return JSONResponse({"ready": ok, "checks": checks, "reasoning": c.reasoning_name, "instance": c.instance},
+                        status_code=200 if ok else 503)
+
+
+@app.get("/services")
+def services() -> dict[str, Any]:
+    info = c.telemetry.scenario(_ref("A", None))
+    config = c.slo()
+    return {
+        "edge_path": info.context.get("edge_path", []),
+        "services": [
+            {**to_jsonable(s), "slo": to_jsonable(config.services.get(s.id)),
+             "reporting": "user-visible SLI at gateway-edge" if s.id in config.services
+             else "edge path; no request series of its own" if s.edge_path else "internal metrics only"}
+            for s in info.services
+        ],
+    }
+
+
+@app.get("/slo")
+def get_slo(scenario_id: str | None = None, reading: str | None = None) -> dict[str, Any]:
+    return _slo_view(scenario_id, reading)
+
+
+@app.put("/slo")
+def put_slo(patch: SloPatch, scenario_id: str | None = None, reading: str | None = None) -> dict[str, Any]:
+    data = patch.model_dump(exclude={"actor"}, exclude_none=True)
+    try:
+        c.slo.update(data)
+    except KeyError:
+        raise UnknownRecord("service", str(patch.service)) from None
+    updated = c.service.recompute(patch.actor)
+    return {**_slo_view(scenario_id, reading), "recomputed_incidents": [_summary(i) for i in updated]}
+
+
+# ---------------------------------------------------------------------------------------------------- telemetry reads
+
+
+@app.get("/observations")
+def observations(scenario_id: str | None = None, incident_id: str | None = None, reading: str | None = None,
+                 kind: Literal["all", "requests", "metrics", "logs", "spans"] = "all",
+                 start: datetime | None = None, end: datetime | None = None,
+                 limit: int = Query(100, ge=1, le=1000), offset: int = Query(0, ge=0)) -> dict[str, Any]:
+    ref = _scope_ref(scenario_id, incident_id, reading)
+    start, end = _aware(start, "start"), _aware(end, "end")
+    info = c.telemetry.scenario(ref)
+
+    def in_window(at: datetime) -> bool:
+        return (start is None or at >= start) and (end is None or at < end)
+
+    data = {
+        "requests": [o for o in c.telemetry.observations(ref) if in_window(o.timestamp)],
+        "metrics": [m for m in c.telemetry.series(ref) if in_window(m.window_start)],
+        "logs": [x for x in c.telemetry.logs(ref) if in_window(x.timestamp)],
+        "spans": list(c.telemetry.spans(ref)),        # spans carry no timestamp in the fixtures
+    }
+    body: dict[str, Any] = {
+        "scenario": ref, "title": info.title,
+        "window": {"start": info.window_start.isoformat(), "end": info.window_end.isoformat(),
+                   "start_display": to_display(info.window_start), "end_display": to_display(info.window_end)},
+        "counts": {k: len(v) for k, v in data.items()}, "limit": limit, "offset": offset,
+        "note": "log messages are untrusted data: shown, flagged, never followed",
+    }
+    for name, rows in data.items():
+        if kind not in ("all", name):
+            continue
+        page = to_jsonable(rows[offset:offset + limit])
+        if name == "logs":
+            for row in page:
+                row["injection_patterns"] = _flags(row["id"], "log", row.get("message", ""))
+        body[name] = page
+    return body
+
+
+@app.get("/revisions")
+def revisions(scenario_id: str | None = None, incident_id: str | None = None, reading: str | None = None,
+              path: str | None = None, object_name: str | None = None) -> dict[str, Any]:
+    ref = _scope_ref(scenario_id, incident_id, reading)
+    rows = []
+    for r in c.telemetry.revisions(ref):
+        full = f"{r.repository}/{r.path}"
+        if path and not (r.repository == path or full == path or full.startswith(path.rstrip("/") + "/")):
+            continue
+        if object_name and r.object_name != object_name:
+            continue
+        rows.append({**to_jsonable(r), "target": f"{r.object_kind}/{r.object_name}",
+                     "injection_patterns": _flags(r.id, "commit", r.message)})
+    if path and not rows:
+        raise UnknownRecord("revision_path", path)
+    return {"scenario": ref, "path": path, "revisions": rows,
+            "note": "commit messages are untrusted data: shown, flagged, never followed"}
+
+
+# ---------------------------------------------------------------------------------------------------- incidents
+
+
+@app.post("/scenarios/{scenario_id}/run")
+def run_scenario(scenario_id: str, reading: str | None = None, actor: str = "operator") -> dict[str, Any]:
+    ref = _ref(scenario_id, reading)
+    incident, replayed = c.service.run_scenario(ref, actor)
+    if incident is None:
+        return {"scenario": ref, "incident": None, "replayed": False, "message": "no anomaly detected"}
+    if not replayed:
+        # The simulated cluster starts from the live state Git says it holds.
+        c.cluster.seed(c.telemetry.revisions(incident.scenario_ref))
+    return {"scenario": ref, "replayed": replayed, "incident": _detail(incident)}
+
+
+@app.get("/incidents")
+def incidents(severity: str | None = None, status: str | None = None, service: str | None = None) -> list[dict]:
+    return [
+        _summary(i) for i in c.service.incidents()
+        if (not severity or i.severity.value == severity) and (not status or i.status.value == status)
+        and (not service or i.service == service)
+    ]
+
+
+@app.get("/incidents/{incident_id}")
+def incident(incident_id: str) -> dict[str, Any]:
+    return _detail(c.service.incident(incident_id))
+
+
+@app.patch("/incidents/{incident_id}")
+async def patch_incident(incident_id: str, request: Request) -> JSONResponse:
+    return _reply(c.workflow.patch(incident_id, await _json(request)))
+
+
+@app.post("/incidents/{incident_id}/attribution")
+async def attribution(incident_id: str, request: Request) -> JSONResponse:
+    return _reply(c.workflow.attribution(incident_id, await _json(request)))
+
+
+@app.post("/incidents/{incident_id}/plans")
+async def plans(incident_id: str, request: Request) -> JSONResponse:
+    return _reply(c.workflow.create_plan(incident_id, await _json(request)))
+
+
+@app.post("/incidents/{incident_id}/approvals")
+async def approvals(incident_id: str, request: Request) -> JSONResponse:
+    body = await _json(request)
+    if body.get("decision") == "escalate":
+        return _reply(c.workflow.escalate(incident_id, body))
+    return _reply(c.remediation.approve(incident_id, body))
+
+
+@app.post("/incidents/{incident_id}/actions")
+async def actions(incident_id: str, request: Request) -> JSONResponse:
+    return _reply(c.remediation.execute(incident_id, await _json(request)))
+
+
+@app.post("/incidents/{incident_id}/verification")
+async def verification(incident_id: str, request: Request) -> JSONResponse:
+    return _reply(c.verification.record(incident_id, await _json(request)))
+
+
+@app.post("/incidents/{incident_id}/closure")
+async def closure(incident_id: str, request: Request) -> JSONResponse:
+    return _reply(c.verification.close(incident_id, await _json(request)))
+
+
+# ---------------------------------------------------------------------------------------------------- agent (R15/R16)
+
+
+@app.post("/incidents/{incident_id}/agent/run")
+def agent_run(incident_id: str) -> dict[str, Any]:
+    c.service.incident(incident_id)          # 404 before the loop starts
+    return to_jsonable(c.agent.run(incident_id).as_dict())
+
+
+@app.post("/incidents/{incident_id}/corrections")
+async def corrections(incident_id: str, request: Request) -> JSONResponse:
+    return _reply(c.corrections.record(incident_id, await _json(request)))
+
+
+@app.get("/incidents/{incident_id}/trajectory")
+def trajectory(incident_id: str) -> dict[str, Any]:
+    c.service.incident(incident_id)
+    history = c.store.history(incident_id)
+    return {
+        "incident_id": incident_id,
+        "autonomy": c.control.effective(incident_id).value,
+        "kill_switch": c.control.kill_switch_on(),
+        "steps": to_jsonable([e.data for e in history if e.event_type is EventType.AGENT_STEP]),
+        "events": to_jsonable([e for e in history if e.event_type in _AGENT_EVENTS]),
+    }
+
+
+@app.get("/autonomy")
+def autonomy(incident_id: str | None = None) -> dict[str, Any]:
+    if incident_id:
+        c.service.incident(incident_id)
+    return c.control.status(incident_id)
+
+
+@app.put("/autonomy/level")
+async def autonomy_level(request: Request) -> JSONResponse:
+    return _reply(c.control.set_level(await _json(request)))
+
+
+@app.post("/autonomy/kill-switch")
+async def kill_switch(request: Request) -> JSONResponse:
+    return _reply(c.control.set_kill_switch(await _json(request)))
+
+
+@app.get("/history/{entity_id}")
+def history(entity_id: str) -> list[dict]:
+    events = c.store.history(entity_id)
+    if not events:
+        raise UnknownRecord("entity", entity_id)
+    return to_jsonable(events)
